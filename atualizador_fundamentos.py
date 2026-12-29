@@ -160,12 +160,21 @@ def extrair_fluxos(dre, dfc):
                    "lucro/prejuizo consolidado"):
         lucro_total.update({k: v for k, v in _conta(dre, ds_contem=padrao).items()
                             if k not in lucro_total})
-    # Lucro atribuível aos controladores tem preferência; senão, o consolidado
-    lucro_final = {**lucro_total, **lucro}
+    # Lucro atribuível aos controladores tem preferência, mas só quando é
+    # diferente de zero: várias companhias entregam a linha 3.11.01 zerada
+    # na CVM (ex.: Sabesp até o 1T26) e o zero não pode sobrescrever o
+    # lucro consolidado (auditoria contra releases, 2026-12-29).
+    lucro_final = dict(lucro_total)
+    lucro_final.update({k: v for k, v in lucro.items() if v})
+    # Se só existe o atribuível (sem consolidado), mantém mesmo zerado:
+    # aí o zero pode ser o resultado legítimo do período.
+    lucro_final.update({k: v for k, v in lucro.items() if k not in lucro_final})
 
     depreciacao = _soma_contas(dfc, lambda d: d["CD_CONTA"].str.startswith("6.01") &
                                d["DS_NORM"].str.contains("deprecia|amortiza|exaust|deplec", na=False) &
-                               ~d["DS_NORM"].str.contains("principal|juros|arrendamento", na=False))
+                               ~d["DS_NORM"].str.contains(
+                                   "principal|juros|arrendamento|custo amortizado|"
+                                   "valor justo|atualizacao", na=False))
     dividendos = _soma_contas(dfc, lambda d: d["CD_CONTA"].str.startswith("6.03") &
                               d["DS_NORM"].str.contains("dividendo|juros sobre", na=False) &
                               d["DS_NORM"].str.contains("pag", na=False) &
@@ -187,14 +196,28 @@ def extrair_estoques(bpa, bpp):
     """Contas de balanço: dict nome -> {(cnpj, dt_fim): valor}."""
     def por_data(d):
         return {(cnpj, fim): v for (cnpj, _ini, fim), v in d.items()}
+
+    # Aplicações financeiras NÃO circulantes (1.02.01.01/.02/.03): nas
+    # seguradoras é onde fica a maior parte das aplicações (ex.: BB
+    # Seguridade tinha R$ 3,48 bi ao custo amortizado fora do circulante).
+    # Só as três contas de segundo nível, para não somar subcontas em dobro.
+    aplicacoes_nc = _soma_contas(
+        bpa, lambda d: d["CD_CONTA"].isin(["1.02.01.01", "1.02.01.02", "1.02.01.03"]) &
+        d["DS_NORM"].str.contains("aplicacoes financeiras", na=False))
+
     return {
         "caixa": por_data(_conta(bpa, codigo="1.01.01")),
         "aplicacoes_financeiras": por_data(_conta(bpa, codigo="1.01.02")),
+        "aplicacoes_nc": por_data(aplicacoes_nc),
         "divida_cp": por_data(_conta(bpp, codigo="2.01.04")),
         "divida_lp": por_data(_conta(bpp, codigo="2.02.01")),
         # Consolidado; nas demonstrações individuais o rótulo é só "Patrimônio Líquido"
         "patrimonio_liquido": por_data({**_conta(bpp, ds_exata="Patrimônio Líquido"),
                                         **_conta(bpp, ds_exata="Patrimônio Líquido Consolidado")}),
+        # Para derivar o PL dos controladores (PL total − não controladores)
+        "patrimonio_nao_controladores": por_data(
+            _conta(bpp, codigo="2.03.09",
+                   ds_exata="Participação dos Acionistas Não Controladores")),
     }
 
 
@@ -223,6 +246,11 @@ def valor_trimestre(fluxo, cnpj, ano, tri):
         if ini_acum < ini:
             acumulado_ant = fluxo.get((cnpj, ini_acum, fim_ant))
             if acumulado_ant is not None:
+                # Acumulado zerado é placeholder de demonstração não
+                # preenchida (ex.: TIM na DFP 2025), não resultado real:
+                # derivar dele geraria um trimestre absurdo.
+                if acumulado == 0 and acumulado_ant != 0:
+                    return None
                 return acumulado - acumulado_ant
     return None
 
@@ -253,8 +281,8 @@ def montar_linhas(fluxos, estoques, ano_atual):
             for cnpj, tickers in cnpj_para_tickers.items():
                 valores = {nome: valor_trimestre(fluxo, cnpj, ano, tri)
                            for nome, fluxo in fluxos.items()}
-                if valores["receita"] is None and valores["lucro_liquido"] is None:
-                    continue  # empresa não divulgou esse período (ou ainda não)
+                if not valores["receita"] and not valores["lucro_liquido"]:
+                    continue  # sem divulgação no período (ou demonstração zerada)
                 est = {nome: mapa.get((cnpj, fim)) for nome, mapa in estoques.items()}
                 for ticker in tickers:
                     info = MAPA_TICKER_CVM[ticker]
@@ -276,16 +304,34 @@ def _pct(num, den):
 
 def calcular_indicadores(df):
     df = df.sort_values(["ticker", "ano", "trimestre"]).reset_index(drop=True)
+    # Depreciação negativa é captura errada de outra linha do DFC, não D&A:
+    # anula para nunca gerar EBITDA menor que o EBIT por esse motivo.
+    df.loc[df["depreciacao"] < 0, "depreciacao"] = None
     # EBITDA = EBIT + depreciação/amortização do DFC (só onde há EBIT; banco não tem)
     df["ebitda"] = df.apply(
         lambda r: r["ebit"] + r["depreciacao"]
         if pd.notna(r["ebit"]) and pd.notna(r["depreciacao"]) else None, axis=1)
     # Receita zerada em holding de seguros não é receita: vira vazio
     df.loc[df["receita"] == 0, "receita"] = None
-    df.loc[df["tipo"] == "banco", ["lucro_bruto", "ebit", "ebitda",
-                                   "divida_cp", "divida_lp"]] = None
+    # Banco e seguradora têm plano de contas financeiro: EBITDA, lucro bruto
+    # e "dívida" das contas genéricas não têm o significado operacional
+    # (na BB Seguridade, 2.02.01 é o passivo não circulante total).
+    df.loc[df["tipo"].isin(["banco", "seguradora"]),
+           ["lucro_bruto", "ebit", "ebitda", "divida_cp", "divida_lp"]] = None
 
+    # Caixa total: circulante para empresas operacionais; nas seguradoras
+    # inclui também as aplicações financeiras não circulantes, que é onde
+    # elas concentram as aplicações (auditoria BBSE3: −43% sem isso).
     df["caixa_total"] = df[["caixa", "aplicacoes_financeiras"]].sum(axis=1, min_count=1)
+    seg = df["tipo"] == "seguradora"
+    df.loc[seg, "caixa_total"] = (
+        df.loc[seg, ["caixa", "aplicacoes_financeiras", "aplicacoes_nc"]]
+        .sum(axis=1, min_count=1))
+
+    # PL dos controladores = PL total − participação de não controladores
+    # (conta 2.03.09); sem a conta, o PL total já é o dos controladores.
+    df["patrimonio_controladores"] = (
+        df["patrimonio_liquido"] - df["patrimonio_nao_controladores"].fillna(0))
     df["divida_bruta"] = df[["divida_cp", "divida_lp"]].sum(axis=1, min_count=1)
     df["divida_liquida"] = df["divida_bruta"] - df["caixa_total"]
 
@@ -293,31 +339,48 @@ def calcular_indicadores(df):
     df["margem_ebitda_pct"] = [_pct(a, b) for a, b in zip(df["ebitda"], df["receita"])]
     df["margem_liquida_pct"] = [_pct(a, b) for a, b in zip(df["lucro_liquido"], df["receita"])]
 
-    # Acumulado de 12 meses (soma dos últimos 4 trimestres) por ticker
+    # Acumulado de 12 meses (soma dos últimos 4 trimestres) por ticker,
+    # só quando os 4 trimestres são consecutivos (sem buraco na série)
+    df["_idx_periodo"] = df["ano"] * 4 + df["trimestre"]
     for col in ("ebitda", "lucro_liquido", "receita"):
-        df[f"{col}_12m"] = (df.groupby("ticker")[col]
-                            .transform(lambda s: s.rolling(4, min_periods=4).sum()))
+        def _soma_12m(grupo, col=col):
+            soma = grupo[col].rolling(4, min_periods=4).sum()
+            consecutivo = (grupo["_idx_periodo"].rolling(4).max()
+                           - grupo["_idx_periodo"].rolling(4).min() == 3)
+            return soma.where(consecutivo)
+        df[f"{col}_12m"] = df.groupby("ticker", group_keys=False).apply(_soma_12m)
     df["divida_liquida_ebitda"] = [
         (d / e) if pd.notna(d) and pd.notna(e) and e > 0 else None
         for d, e in zip(df["divida_liquida"], df["ebitda_12m"])]
+    # ROE sobre o PL dos controladores (o lucro é o atribuível a eles);
+    # continua sendo PL final do período, não PL médio — ver README.
     df["roe_12m_pct"] = [_pct(l, pl) for l, pl in zip(df["lucro_liquido_12m"],
-                                                       df["patrimonio_liquido"])]
+                                                       df["patrimonio_controladores"])]
 
-    # Variações ano contra ano (mesmo trimestre do ano anterior)
+    # Variações ano contra ano (mesmo trimestre do ano anterior, casado por
+    # ano/trimestre — não por posição, para não comparar errado se houver
+    # buraco na série)
+    anterior = df[["ticker", "ano", "trimestre", "receita", "ebitda", "lucro_liquido"]].copy()
+    anterior["ano"] = anterior["ano"] + 1
+    anterior = anterior.rename(columns={c: f"{c}_ano_anterior"
+                                        for c in ("receita", "ebitda", "lucro_liquido")})
+    df = df.merge(anterior, on=["ticker", "ano", "trimestre"], how="left")
     for col in ("receita", "ebitda", "lucro_liquido"):
-        anterior = df.groupby("ticker")[col].shift(4)
         df[f"{col}_yoy_pct"] = [
             ((a - b) / abs(b) * 100) if pd.notna(a) and pd.notna(b) and b != 0 else None
-            for a, b in zip(df[col], anterior)]
-    return df
+            for a, b in zip(df[col], df[f"{col}_ano_anterior"])]
+    return df.drop(columns=["_idx_periodo", "receita_ano_anterior",
+                            "ebitda_ano_anterior", "lucro_liquido_ano_anterior"])
 
 
 COLUNAS_SAIDA = [
     "ticker", "empresa", "cnpj", "cd_cvm", "tipo", "periodo", "ano", "trimestre",
     "data_fim", "receita", "lucro_bruto", "ebit", "depreciacao", "ebitda",
     "lucro_liquido", "margem_bruta_pct", "margem_ebitda_pct", "margem_liquida_pct",
-    "caixa", "aplicacoes_financeiras", "caixa_total", "divida_cp", "divida_lp",
-    "divida_bruta", "divida_liquida", "patrimonio_liquido", "fco",
+    "caixa", "aplicacoes_financeiras", "aplicacoes_nc", "caixa_total",
+    "divida_cp", "divida_lp",
+    "divida_bruta", "divida_liquida", "patrimonio_liquido",
+    "patrimonio_controladores", "fco",
     "dividendos_pagos", "receita_12m", "ebitda_12m", "lucro_liquido_12m",
     "divida_liquida_ebitda", "roe_12m_pct",
     "receita_yoy_pct", "ebitda_yoy_pct", "lucro_liquido_yoy_pct",

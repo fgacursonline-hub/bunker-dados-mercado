@@ -10,7 +10,7 @@ sqlalchemy
 pg8000
 st-supabase-connection
 tensorflow
-google-generativeai
+google-genai
 beautifulsoup4
 lxml
 curl_cffi>=0.7.0
